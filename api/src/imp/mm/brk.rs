@@ -1,13 +1,13 @@
 use axerrno::LinuxResult;
-use axtask::{TaskExtRef, current};
+use starry_core::task::current_process_data;
+use syscall_trace::syscall_trace;
 
+#[syscall_trace]
 pub fn sys_brk(addr: usize) -> LinuxResult<isize> {
-    let task = current();
-    let process_data = task.task_ext().process_data();
-    let mut return_val: isize = process_data.get_heap_top() as isize;
-    let heap_bottom = process_data.get_heap_bottom() as usize;
+    let mut return_val: isize = current_process_data().get_heap_top() as isize;
+    let heap_bottom = current_process_data().get_heap_bottom();
     if addr != 0 && addr >= heap_bottom && addr <= heap_bottom + axconfig::plat::USER_HEAP_SIZE {
-        process_data.set_heap_top(addr);
+        current_process_data().set_heap_top(addr);
         return_val = addr as isize;
     }
     Ok(return_val)

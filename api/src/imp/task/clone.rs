@@ -1,32 +1,25 @@
-use core::sync::atomic::Ordering;
-
+use alloc::string::ToString;
 use alloc::sync::Arc;
+use arceos_posix_api::FD_TABLE;
 use axerrno::{LinuxError, LinuxResult};
 use axfs::{CURRENT_DIR, CURRENT_DIR_PATH};
-use axhal::arch::{TrapFrame, UspaceContext};
-use axprocess::Pid;
-use axsync::Mutex;
-use axtask::{TaskExtRef, current};
+use axhal::arch::UspaceContext;
+use axsignal::Signo;
+use axtask::current;
 use bitflags::bitflags;
-use linux_raw_sys::general::{
-    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_IO, CLONE_NEWCGROUP,
-    CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS,
-    CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PTRACE, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM,
-    CLONE_THREAD, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, SIGCHLD,
+use core::sync::atomic::Ordering;
+use linux_raw_sys::general::*;
+use spin::Mutex;
+use starry_core::mm::copy_from_kernel;
+use starry_core::process::{ProcessData, create_thread_data, get_process_data};
+use starry_core::task::{
+    TaskExt, create_user_task, current_process, current_process_data, read_trapframe_from_kstack,
 };
-use starry_core::{
-    mm::copy_from_kernel,
-    task::{ProcessData, TaskExt, ThreadData, add_thread_to_table, new_user_task},
-};
-
-use crate::{fd::FD_TABLE, ptr::UserPtr};
-
-use super::on_task_enter;
 
 bitflags! {
     /// Options for use with [`sys_clone`].
     #[derive(Debug, Clone, Copy, Default)]
-    struct CloneFlags: u32 {
+    pub struct CloneFlags: u32 {
         /// The calling process and the child process run in the same
         /// memory space.
         const VM = CLONE_VM;
@@ -86,149 +79,142 @@ bitflags! {
     }
 }
 
-pub fn sys_clone(
-    flags: u32,
-    stack: usize,
-    ptid: usize,
-    arg3: usize,
-    arg4: usize,
+pub fn sys_clone_impl(
+    clone_flags: CloneFlags,
+    new_sp: usize,
+    tls: usize,
+    addr_child_tid: usize,
+    exit_signal: Option<Signo>,
 ) -> LinuxResult<isize> {
-    let (tls, ctid) = if cfg!(any(target_arch = "x86_64", target_arch = "loongarch64")) {
-        (arg4, arg3)
-    } else {
-        (arg3, arg4)
-    };
-
-    const FLAG_MASK: u32 = 0xff;
-    let _exit_signal = flags & FLAG_MASK;
-    let flags = CloneFlags::from_bits_truncate(flags & !FLAG_MASK);
-
-    info!(
-        "sys_clone <= flags: {:?}, exit_signal: {}, stack: {:#x}, ptid: {:#x}, ctid: {:#x}, tls: {:#x}",
-        flags, _exit_signal, stack, ptid, ctid, tls
-    );
-
-    let curr = current();
-    let mut new_task = new_user_task(curr.name(), Some(on_task_enter));
-
-    let trap_frame = read_trapframe_from_kstack(curr.get_kernel_stack_top().unwrap());
+    // duplicate trap frame
+    let trap_frame = read_trapframe_from_kstack(current().get_kernel_stack_top().unwrap());
     let mut new_uctx = UspaceContext::from(&trap_frame);
-    if stack != 0 {
-        new_uctx.set_sp(stack);
+    // set user stack
+    // If new_sp == 0, the child uses a duplicate of the parent's stack.
+    // (Copy-on-write semantics ensure that the child gets separate copies of stack pages
+    // when either process modifies the stack.)
+    // In this case, for correct operation, the CLONE_VM option should not be specified.
+    // (If the child shares the parent's memory because of the use of the CLONE_VM flag,
+    // then no copy-on-write duplication occurs and chaos is likely to result.)
+    if new_sp != 0 {
+        new_uctx.set_sp(new_sp);
     }
+    // set return value of the new thread(task)
     new_uctx.set_retval(0);
-
-    if flags.contains(CloneFlags::SETTLS) {
-        let _ = new_uctx.try_set_tls(tls);
-        new_task.ctx_mut().set_tls(tls.into());
-    } else {
-        new_task
-            .ctx_mut()
-            .set_tls(axhal::arch::read_thread_pointer().into());
+    // set thread local storage
+    if clone_flags.contains(CloneFlags::SETTLS) {
+        new_uctx.set_tls(tls.into());
     }
 
-    let tid = new_task.id().as_u64() as Pid;
-    let process = if flags.contains(CloneFlags::THREAD) {
-        if !flags.contains(CloneFlags::VM | CloneFlags::SIGHAND) {
-            return Err(LinuxError::EINVAL);
-        }
-        new_task.ctx_mut().set_page_table_root(
-            curr.task_ext()
-                .process_data()
-                .aspace
-                .lock()
-                .page_table_root(),
-        );
+    // create user task for scheduler
+    let name = current().name().to_string() + "_";
+    let mut new_task = create_user_task(name, new_uctx);
 
-        curr.task_ext().thread.process()
+    // init task extended data
+    let (thread, thread_data) = if clone_flags.contains(CloneFlags::THREAD) {
+        // create thread
+        // clone address space
+        let page_table = current_process_data().addr_space.lock().page_table_root();
+        new_task.ctx_mut().set_page_table_root(page_table);
+
+        let thread = current_process().create_thread();
+        let thread_data = create_thread_data(current_process_data().clone(), thread.get_tid());
+        // signals
+        // for thread, there should be no exit_signal,
+        // and there must be a CLONE_SIGHAND flag
+        // so we needn't do anything here
+        (thread, thread_data)
     } else {
-        // create a new process
-        let builder = if flags.contains(CloneFlags::PARENT) {
-            curr.task_ext()
-                .thread
-                .process()
-                .parent()
-                .ok_or(LinuxError::EINVAL)?
-                .fork(tid)
+        // create process
+        // construct process data
+        // address space
+        let addr_space = if clone_flags.contains(CloneFlags::VM) {
+            // create another reference to the same address space
+            // we clone the `Arc` itself rather than the data
+            current_process_data().addr_space.clone()
         } else {
-            curr.task_ext().thread.process().fork(tid)
+            // clone the address space
+            let addr_space = &current_process_data().addr_space;
+            let mut addr_space = addr_space.lock();
+            let mut new_addr_space = addr_space.clone_or_err()?;
+            copy_from_kernel(&mut new_addr_space)?;
+            Arc::new(Mutex::new(new_addr_space))
         };
-
-        let aspace = if flags.contains(CloneFlags::VM) {
-            curr.task_ext().process_data().aspace.clone()
+        let page_table = addr_space.lock().page_table_root();
+        new_task.ctx_mut().set_page_table_root(page_table);
+        // parent
+        let parent = if clone_flags.contains(CloneFlags::PARENT) {
+            current_process().get_parent().ok_or(LinuxError::EINVAL)?
         } else {
-            let mut aspace = curr.task_ext().process_data().aspace.lock();
-            let mut aspace = aspace.clone_or_err()?;
-            copy_from_kernel(&mut aspace)?;
-            Arc::new(Mutex::new(aspace))
+            current_process()
         };
-        new_task
-            .ctx_mut()
-            .set_page_table_root(aspace.lock().page_table_root());
-
+        // signals
+        let signal_actions = if clone_flags.contains(CloneFlags::SIGHAND) {
+            let parent_data = get_process_data(parent.get_pid()).unwrap();
+            parent_data.signal.actions.clone()
+        } else {
+            Arc::default()
+        };
+        // fork new process
+        let new_process = parent.fork();
+        let new_thread = new_process.get_main_thread().unwrap();
         let process_data = ProcessData::new(
-            curr.task_ext().process_data().exe_path.read().clone(),
-            aspace,
+            current_process_data().command_line.lock().clone(),
+            addr_space,
+            signal_actions,
+            exit_signal,
         );
+        let thread_data = create_thread_data(Arc::new(process_data), new_thread.get_tid());
 
-        if flags.contains(CloneFlags::FILES) {
-            FD_TABLE
-                .deref_from(&process_data.ns)
-                .init_shared(FD_TABLE.share());
-        } else {
-            FD_TABLE
-                .deref_from(&process_data.ns)
-                .init_new(FD_TABLE.copy_inner());
-        }
-
-        if flags.contains(CloneFlags::FS) {
-            CURRENT_DIR
-                .deref_from(&process_data.ns)
-                .init_shared(CURRENT_DIR.share());
-            CURRENT_DIR_PATH
-                .deref_from(&process_data.ns)
-                .init_shared(CURRENT_DIR_PATH.share());
-        } else {
-            CURRENT_DIR
-                .deref_from(&process_data.ns)
-                .init_new(CURRENT_DIR.copy_inner());
-            CURRENT_DIR_PATH
-                .deref_from(&process_data.ns)
-                .init_new(CURRENT_DIR_PATH.copy_inner());
-        }
-        &builder.data(process_data).build()
+        (new_thread, thread_data)
     };
 
-    let thread = process.new_thread(tid).data(ThreadData::new()).build();
-    add_thread_to_table(&thread);
-
-    if flags.contains(CloneFlags::PARENT_SETTID) {
-        let ptr: UserPtr<Pid> = ptid.into();
-        if let Ok(tid) = ptr.get_as_mut() {
-            *tid = thread.tid();
-        }
-    }
-    if flags.contains(CloneFlags::CHILD_SETTID) {
-        let thr_data: &ThreadData = thread.data().unwrap();
-        thr_data.set_child_tid.store(ctid, Ordering::Relaxed);
-    }
-    if flags.contains(CloneFlags::CHILD_CLEARTID) {
-        let thr_data: &ThreadData = thread.data().unwrap();
-        thr_data.clear_child_tid.store(ctid, Ordering::Relaxed);
+    // share or create process/thread data
+    if clone_flags.contains(CloneFlags::FILES) {
+        FD_TABLE
+            .deref_from(&thread_data.namespace)
+            .init_shared(FD_TABLE.share());
+    } else {
+        FD_TABLE
+            .deref_from(&thread_data.namespace)
+            .init_new(FD_TABLE.copy_inner());
     }
 
-    new_task.init_task_ext(TaskExt::new(new_uctx, thread));
+    if clone_flags.contains(CloneFlags::FS) {
+        CURRENT_DIR
+            .deref_from(&thread_data.namespace)
+            .init_shared(CURRENT_DIR.share());
+        CURRENT_DIR_PATH
+            .deref_from(&thread_data.namespace)
+            .init_shared(CURRENT_DIR_PATH.share());
+    } else {
+        CURRENT_DIR
+            .deref_from(&thread_data.namespace)
+            .init_new(CURRENT_DIR.copy_inner());
+        CURRENT_DIR_PATH
+            .deref_from(&thread_data.namespace)
+            .init_new(CURRENT_DIR_PATH.copy_inner());
+    }
+
+    if clone_flags.contains(CloneFlags::CHILD_SETTID) {
+        thread_data
+            .addr_set_child_tid
+            .store(addr_child_tid, Ordering::Relaxed);
+    }
+
+    if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
+        thread_data
+            .addr_clear_child_tid
+            .store(addr_child_tid, Ordering::Relaxed);
+    }
+
+    // create `TaskExt`
+    let tid = thread.get_tid();
+    new_task.init_task_ext(TaskExt::new(thread, thread_data));
+
+    // spawn the task
     axtask::spawn_task(new_task);
 
+    // return the thread id of the new thread
     Ok(tid as _)
-}
-
-fn read_trapframe_from_kstack(kstack_top: usize) -> TrapFrame {
-    let trap_frame_size = core::mem::size_of::<TrapFrame>();
-    let trap_frame_ptr = (kstack_top - trap_frame_size) as *mut TrapFrame;
-    unsafe { *trap_frame_ptr }
-}
-
-pub fn sys_fork() -> LinuxResult<isize> {
-    sys_clone(SIGCHLD, 0, 0, 0, 0)
 }

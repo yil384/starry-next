@@ -1,4 +1,6 @@
 use core::arch::naked_asm;
+#[cfg(feature = "fp_simd")]
+use core::mem::offset_of;
 use memory_addr::VirtAddr;
 
 /// General registers of Loongarch64.
@@ -40,6 +42,19 @@ pub struct GeneralRegisters {
     pub s8: usize,
 }
 
+/// Floating-point registers of LoongArch64.
+#[cfg(feature = "fp_simd")]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FpStatus {
+    /// Floating-point registers (f0-f31)
+    pub fp: [u64; 32],
+    /// Floating-point Condition Code register
+    pub fcc: [u8; 8],
+    /// Floating-point Control and Status register
+    pub fcsr: usize,
+}
+
 /// Saved registers when a trap (interrupt or exception) occurs.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -55,7 +70,7 @@ pub struct TrapFrame {
 impl TrapFrame {
     /// Gets the 0th syscall argument.
     pub const fn arg0(&self) -> usize {
-        self.regs.a0 as _
+        self.regs.a0
     }
 
     /// Sets the 0th syscall argument.
@@ -65,7 +80,7 @@ impl TrapFrame {
 
     /// Gets the 1st syscall argument.
     pub const fn arg1(&self) -> usize {
-        self.regs.a1 as _
+        self.regs.a1
     }
 
     /// Sets the 1st syscall argument.
@@ -75,7 +90,7 @@ impl TrapFrame {
 
     /// Gets the 2nd syscall argument.
     pub const fn arg2(&self) -> usize {
-        self.regs.a2 as _
+        self.regs.a2
     }
 
     /// Sets the 2nd syscall argument.
@@ -85,7 +100,7 @@ impl TrapFrame {
 
     /// Gets the 3rd syscall argument.
     pub const fn arg3(&self) -> usize {
-        self.regs.a3 as _
+        self.regs.a3
     }
 
     /// Sets the 3rd syscall argument.
@@ -95,7 +110,7 @@ impl TrapFrame {
 
     /// Gets the 4th syscall argument.
     pub const fn arg4(&self) -> usize {
-        self.regs.a4 as _
+        self.regs.a4
     }
 
     /// Sets the 4th syscall argument.
@@ -105,7 +120,7 @@ impl TrapFrame {
 
     /// Gets the 5th syscall argument.
     pub const fn arg5(&self) -> usize {
-        self.regs.a5 as _
+        self.regs.a5
     }
 
     /// Sets the 5th syscall argument.
@@ -135,7 +150,7 @@ impl TrapFrame {
 
     /// Gets the return value register.
     pub const fn retval(&self) -> usize {
-        self.regs.a0 as _
+        self.regs.a0
     }
 
     /// Sets the return value register.
@@ -148,11 +163,14 @@ impl TrapFrame {
         self.regs.ra = ra;
     }
 
-    /// Sets the TLS (thread-local storage) register, if containing such a register.
-    #[must_use]
-    pub const fn try_set_tls(&mut self, tls: usize) -> bool {
-        self.regs.tp = tls;
-        true
+    /// Gets the TLS area.
+    pub const fn tls(&self) -> usize {
+        self.regs.tp
+    }
+
+    /// Sets the TLS area.
+    pub const fn set_tls(&mut self, tls_area: usize) {
+        self.regs.tp = tls_area;
     }
 }
 
@@ -249,7 +267,7 @@ impl core::ops::DerefMut for UspaceContext {
 ///
 /// - Callee-saved registers
 /// - Stack pointer register
-/// - Thread pointer register (for thread-local storage, currently unsupported)
+/// - Thread pointer register (for kernel space thread-local storage)
 /// - FP/SIMD registers
 ///
 /// On context switch, current task saves its context from CPU to memory,
@@ -269,6 +287,9 @@ pub struct TaskContext {
     #[cfg(feature = "uspace")]
     /// user page table root
     pub pgdl: usize,
+    #[cfg(feature = "fp_simd")]
+    /// Floating Point Status
+    pub fp_status: FpStatus,
 }
 
 impl TaskContext {
@@ -282,16 +303,6 @@ impl TaskContext {
     pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, tls_area: VirtAddr) {
         self.sp = kstack_top.as_usize();
         self.ra = entry;
-        self.tp = tls_area.as_usize();
-    }
-
-    /// Gets the TLS area.
-    pub fn tls(&self) -> VirtAddr {
-        VirtAddr::from(self.tp)
-    }
-
-    /// Sets the TLS area.
-    pub fn set_tls(&mut self, tls_area: VirtAddr) {
         self.tp = tls_area.as_usize();
     }
 
@@ -319,8 +330,48 @@ impl TaskContext {
                 unsafe { super::write_page_table_root0(pa!(next_ctx.pgdl)) };
             }
         }
+        #[cfg(feature = "fp_simd")]
+        unsafe {
+            save_fp_registers(&mut self.fp_status);
+            restore_fp_registers(&next_ctx.fp_status);
+        }
+
         unsafe { context_switch(self, next_ctx) }
     }
+}
+
+#[cfg(feature = "fp_simd")]
+#[naked]
+unsafe extern "C" fn save_fp_registers(fp_status: &mut FpStatus) {
+    naked_asm!(
+        include_fp_asm_macros!(),
+        "
+        PUSH_FLOAT_REGS $a0
+        addi.d $t8, $a0, {fcc_offset}
+        SAVE_FCC $t8
+        addi.d $t8, $a0, {fcsr_offset}
+        SAVE_FCSR $t8
+        ret",
+        fcc_offset = const offset_of!(FpStatus, fcc),
+        fcsr_offset = const offset_of!(FpStatus, fcsr),
+    )
+}
+
+#[cfg(feature = "fp_simd")]
+#[naked]
+unsafe extern "C" fn restore_fp_registers(fp_status: &FpStatus) {
+    naked_asm!(
+        include_fp_asm_macros!(),
+        "
+        POP_FLOAT_REGS $a0
+        addi.d $t8, $a0, {fcc_offset}
+        RESTORE_FCC $t8
+        addi.d $t8, $a0, {fcsr_offset}
+        RESTORE_FCSR $t8
+        ret",
+        fcc_offset = const offset_of!(FpStatus, fcc),
+        fcsr_offset = const offset_of!(FpStatus, fcsr),
+    )
 }
 
 #[naked]

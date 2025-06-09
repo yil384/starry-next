@@ -3,7 +3,7 @@
 int main()
 {
     printf("Sleeping for 5 seconds...\n");
-    sleep(1);
+    sleep(5);
     printf("Done!\n");
     return 0;
 }

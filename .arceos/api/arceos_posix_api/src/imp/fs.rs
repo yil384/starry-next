@@ -1,27 +1,52 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use core::ffi::{c_char, c_int};
-
 use axerrno::{LinuxError, LinuxResult};
 use axfs::fops::OpenOptions;
 use axio::{PollState, SeekFrom};
 use axsync::Mutex;
+use core::ffi::{c_char, c_int};
 
 use super::fd_ops::{FileLike, get_file_like};
 use crate::AT_FDCWD;
 use crate::{ctypes, utils::char_ptr_to_str};
 
+// TODO: remove it to `utils`
+use crate::ctypes::timespec;
+use core::hash::Hasher;
+
+struct SimpleHasher(i32);
+impl Hasher for SimpleHasher {
+    fn finish(&self) -> u64 {
+        self.0.abs() as _
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(31).wrapping_add(b as i32);
+        }
+    }
+}
+
+pub fn hash_string(s: &str) -> u64 {
+    let mut hasher = SimpleHasher(0);
+    hasher.write(s.as_bytes());
+    hasher.finish()
+}
+
 /// File wrapper for `axfs::fops::File`.
 pub struct File {
     inner: Mutex<axfs::fops::File>,
     path: String,
+    pub atime: Mutex<timespec>,
+    pub mtime: Mutex<timespec>,
 }
 
 impl File {
-    fn new(inner: axfs::fops::File, path: String) -> Self {
+    pub fn new(inner: axfs::fops::File, path: &str) -> Self {
         Self {
             inner: Mutex::new(inner),
-            path,
+            path: path.to_string(),
+            atime: Mutex::new(timespec::default()),
+            mtime: Mutex::new(timespec::default()),
         }
     }
 
@@ -29,7 +54,7 @@ impl File {
         super::fd_ops::add_file_like(Arc::new(self))
     }
 
-    fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>> {
+    pub fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>> {
         let f = super::fd_ops::get_file_like(fd)?;
         f.into_any()
             .downcast::<Self>()
@@ -61,8 +86,10 @@ impl FileLike for File {
         let ty = metadata.file_type() as u8;
         let perm = metadata.perm().bits() as u32;
         let st_mode = ((ty as u32) << 12) | perm;
+        // TODO: true inode
+        let fake_inode = hash_string(self.path());
         Ok(ctypes::stat {
-            st_ino: 1,
+            st_ino: fake_inode,
             st_nlink: 1,
             st_mode,
             st_uid: 1000,
@@ -70,6 +97,8 @@ impl FileLike for File {
             st_size: metadata.size() as _,
             st_blocks: metadata.blocks() as _,
             st_blksize: 512,
+            st_atime: *self.atime.lock(),
+            st_mtime: *self.mtime.lock(),
             ..Default::default()
         })
     }
@@ -118,6 +147,9 @@ fn flags_to_options(flags: c_int, _mode: ctypes::mode_t) -> OpenOptions {
     if flags & ctypes::O_DIRECTORY != 0 {
         options.directory(true);
     }
+    if flags & ctypes::O_EXCL != 0 {
+        options.create_new(true);
+    }
     options
 }
 
@@ -143,7 +175,7 @@ pub fn sys_open(filename: *const c_char, flags: c_int, mode: ctypes::mode_t) -> 
 /// filename: file path to be opened or created
 /// flags: open flags
 /// mode: see man 7 inode
-/// return new file descriptor if succeed, or return -1.
+/// return new file descriptor if success, or return -1.
 pub fn sys_openat(
     dirfd: c_int,
     filename: *const c_char,
@@ -203,11 +235,7 @@ where
         }
     }
 
-    Directory::new(
-        open_dir(filename, options).map_err(Into::into)?,
-        filename.to_string(),
-    )
-    .add_to_fd_table()
+    Directory::new(open_dir(filename, options).map_err(Into::into)?, filename).add_to_fd_table()
 }
 
 /// Set the position of the file indicated by `fd`.
@@ -234,14 +262,21 @@ pub unsafe fn sys_stat(path: *const c_char, buf: *mut ctypes::stat) -> c_int {
     let path = char_ptr_to_str(path);
     debug!("sys_stat <= {:?} {:#x}", path, buf as usize);
     syscall_body!(sys_stat, {
+        let path = path?;
         if buf.is_null() {
             return Err(LinuxError::EFAULT);
         }
         let mut options = OpenOptions::new();
         options.read(true);
-        let file = axfs::fops::File::open(path?, &options)?;
-        let st = File::new(file, path?.to_string()).stat()?;
-        unsafe { *buf = st };
+        if let Ok(file) = axfs::fops::File::open(path, &options) {
+            let st = File::new(file, path).stat()?;
+            unsafe { *buf = st };
+        } else if let Ok(dir) = axfs::fops::Directory::open_dir(path, &options) {
+            let st = Directory::new(dir, path).stat()?;
+            unsafe { *buf = st };
+        } else {
+            return Err(LinuxError::ENOENT);
+        }
         Ok(0)
     })
 }
@@ -317,10 +352,10 @@ pub struct Directory {
 }
 
 impl Directory {
-    fn new(inner: axfs::fops::Directory, path: String) -> Self {
+    pub fn new(inner: axfs::fops::Directory, path: &str) -> Self {
         Self {
             inner: Mutex::new(inner),
-            path,
+            path: path.to_string(),
         }
     }
 
@@ -340,6 +375,11 @@ impl Directory {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    /// Get the inner node of the directory.
+    pub fn inner(&self) -> &Mutex<axfs::fops::Directory> {
+        &self.inner
+    }
 }
 
 impl FileLike for Directory {
@@ -352,7 +392,22 @@ impl FileLike for Directory {
     }
 
     fn stat(&self) -> LinuxResult<ctypes::stat> {
-        Err(LinuxError::EBADF)
+        let metadata = self.inner.lock().get_attr()?;
+        let ty = metadata.file_type() as u8;
+        let perm = metadata.perm().bits() as u32;
+        let st_mode = ((ty as u32) << 12) | perm;
+        let fake_inode = hash_string(self.path());
+        Ok(ctypes::stat {
+            st_ino: fake_inode,
+            st_nlink: 2,
+            st_mode,
+            st_uid: 1000,
+            st_gid: 1000,
+            st_size: metadata.size() as _,
+            st_blocks: metadata.blocks() as _,
+            st_blksize: 4096,
+            ..Default::default()
+        })
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {

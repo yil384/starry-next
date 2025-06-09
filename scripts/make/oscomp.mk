@@ -22,7 +22,7 @@ IMG_URL := https://github.com/Azure-stars/testsuits-for-oskernel/releases/downlo
 
 define load_img
 	@if [ ! -f $(PWD)/sdcard-$(ARCH).img ]; then \
-		wget $(IMG_URL); \
+		wget -nv $(IMG_URL); \
 		gunzip $(PWD)/sdcard-$(ARCH).img.gz; \
 	fi
 	cp $(PWD)/sdcard-$(ARCH).img $(AX_ROOT)/disk.img

@@ -1,4 +1,5 @@
 use core::cell::UnsafeCell;
+use core::error;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -9,6 +10,7 @@ use axsync::Mutex;
 
 use axtask::yield_now;
 use smoltcp::iface::SocketHandle;
+use smoltcp::socket;
 use smoltcp::socket::tcp::{self, ConnectError, State};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
@@ -184,6 +186,7 @@ impl TcpSocket {
                 info!("Use eth net");
                 &super::ETH0.iface
             };
+            error!("TCP socket connect 1, state: {}", self.get_state());
 
             let (local_endpoint, remote_endpoint) = SOCKET_SET
                 .with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
@@ -197,36 +200,48 @@ impl TcpSocket {
                                 ax_err!(ConnectionRefused, "socket connect() failed")
                             }
                         })?;
+                    error!("TCP socket connect 2, state: {}", self.get_state());
                     Ok::<(IpEndpoint, IpEndpoint), AxError>((
                         socket.local_endpoint().unwrap(),
                         socket.remote_endpoint().unwrap(),
                     ))
                 })?;
+            error!("TCP socket connect 2.1, state: {}", self.get_state());
             unsafe {
                 // SAFETY: no other threads can read or write these fields as we
                 // have changed the state to `BUSY`.
                 self.local_addr.get().write(local_endpoint);
+                error!("TCP socket connect 2.2, state: {}", self.get_state());
                 self.peer_addr.get().write(remote_endpoint);
+                error!("TCP socket connect 2.3, state: {}", self.get_state());
                 self.handle.get().write(Some(handle));
+                error!("TCP socket connect 2.4, state: {}", self.get_state());
             }
             Ok(())
         })
         .unwrap_or_else(|_| ax_err!(AlreadyExists, "socket connect() failed: already connected"))?; // EISCONN
 
+        error!("TCP socket connect 3, state: {}", self.get_state());
         // HACK: yield() to let server to listen
         yield_now();
 
+        error!("TCP socket connect 4, state: {}", self.get_state());
+        
         // Here our state must be `CONNECTING`, and only one thread can run here.
         if self.is_nonblocking() {
             Err(AxError::WouldBlock)
         } else {
             self.block_on(|| {
+                error!("TCP socket connect 5, state: {}", self.get_state());
                 let PollState { writable, .. } = self.poll_connect()?;
+                error!("TCP socket connect 6, state: {}", self.get_state());
+                error!("TCP socket connect writable: {}", writable);
                 if !writable {
                     Err(AxError::WouldBlock)
                 } else if self.get_state() == STATE_CONNECTED {
                     Ok(())
                 } else {
+                    error!("TCP socket connect 7, state: {}", self.get_state());
                     ax_err!(ConnectionRefused, "socket connect() failed")
                 }
             })
@@ -245,6 +260,7 @@ impl TcpSocket {
             if local_addr.port() == 0 {
                 local_addr.set_port(get_ephemeral_port()?);
             }
+            error!("TCP socket bind, state: {}", self.get_state());
             // SAFETY: no other threads can read or write `self.local_addr` as we
             // have changed the state to `BUSY`.
             unsafe {
@@ -254,6 +270,7 @@ impl TcpSocket {
                 }
                 self.local_addr.get().write(from_core_sockaddr(local_addr));
             }
+            error!("TCP socket bind 1, state: {}", self.get_state());
             let local_endpoint = from_core_sockaddr(local_addr);
             let bound_endpoint = self.bound_endpoint()?;
             let handle = unsafe { self.handle.get().read() }
@@ -261,6 +278,7 @@ impl TcpSocket {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 socket.set_bound_endpoint(bound_endpoint);
             });
+            error!("TCP socket bind 2, state: {}", self.get_state());
 
             if !self.is_reuse_addr() {
                 SOCKET_SET.bind_check(local_endpoint.addr, local_endpoint.port)?;
@@ -617,6 +635,7 @@ impl TcpSocket {
     fn poll_connect(&self) -> AxResult<PollState> {
         // SAFETY: `self.handle` should be initialized above.
         let handle = unsafe { self.handle.get().read().unwrap() };
+        error!("TCP socket poll_connect, state: {}", self.get_state());
         let writable =
             SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| match socket.state() {
                 State::SynSent => false, // wait for connection
@@ -630,6 +649,11 @@ impl TcpSocket {
                     true
                 }
                 _ => {
+                    error!(
+                        "TCP socket {}: connection failed, state: {:?}",
+                        handle,
+                        socket.state()
+                    );
                     unsafe {
                         self.local_addr.get().write(UNSPECIFIED_ENDPOINT);
                         self.peer_addr.get().write(UNSPECIFIED_ENDPOINT);
@@ -677,7 +701,9 @@ impl TcpSocket {
             f()
         } else {
             loop {
+                error!("TCP socket block_on, state: {}", self.get_state());
                 SOCKET_SET.poll_interfaces();
+                error!("TCP socket block_on after poll, state: {}", self.get_state());
                 match f() {
                     Ok(t) => return Ok(t),
                     Err(AxError::WouldBlock) => axtask::yield_now(),

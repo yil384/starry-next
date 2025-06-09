@@ -1,4 +1,5 @@
 use page_table_entry::MappingFlags;
+use x86::controlregs::cr4;
 use x86::{controlregs::cr2, irq::*};
 use x86_64::structures::idt::PageFaultErrorCode;
 
@@ -31,17 +32,26 @@ fn handle_page_fault(tf: &TrapFrame) {
 
 #[unsafe(no_mangle)]
 fn x86_trap_handler(tf: &mut TrapFrame) {
+    #[cfg(feature = "uspace")]
+    super::tls::switch_to_kernel_fs_base(tf);
+    if !matches!(tf.vector as u8, IRQ_VECTOR_START..=IRQ_VECTOR_END) {
+        unmask_irqs(tf);
+    }
     match tf.vector as u8 {
         PAGE_FAULT_VECTOR => handle_page_fault(tf),
         BREAKPOINT_VECTOR => debug!("#BP @ {:#x} ", tf.rip),
         GENERAL_PROTECTION_FAULT_VECTOR => {
+            let instr = unsafe { *(tf.rip as *const u64) };
+            debug!("instr: {:#x?}", instr);
+            let cr4 = unsafe { cr4() };
+            debug!("cr4: {:?}({:#b})", cr4, cr4.bits());
             panic!(
                 "#GP @ {:#x}, error_code={:#x}:\n{:#x?}",
                 tf.rip, tf.error_code, tf
             );
         }
         #[cfg(feature = "uspace")]
-        LEGACY_SYSCALL_VECTOR => super::syscall::x86_syscall_handler(tf),
+        LEGACY_SYSCALL_VECTOR => super::syscall::handle_syscall(tf),
         IRQ_VECTOR_START..=IRQ_VECTOR_END => {
             handle_trap!(IRQ, tf.vector as _);
         }
@@ -57,6 +67,9 @@ fn x86_trap_handler(tf: &mut TrapFrame) {
         }
     }
     crate::trap::post_trap_callback(tf, tf.is_user());
+    #[cfg(feature = "uspace")]
+    super::tls::switch_to_user_fs_base(tf);
+    mask_irqs();
 }
 
 fn vec_to_str(vec: u64) -> &'static str {
@@ -90,4 +103,23 @@ fn err_code_to_flags(err_code: u64) -> Result<MappingFlags, u64> {
         }
         Ok(flags)
     }
+}
+
+// Interrupt unmasking function for exception handling.
+// NOTE: It must be invoked after the switch to kernel mode has finished
+//
+// If interrupts were enabled before the exception (`IF` bit in `RFlags`
+// is set), re-enable interrupts before handling the exception.
+pub(super) fn unmask_irqs(tf: &TrapFrame) {
+    use x86_64::registers::rflags::RFlags;
+    const IF: u64 = RFlags::INTERRUPT_FLAG.bits();
+    if tf.rflags & IF == IF {
+        super::enable_irqs();
+    } else {
+        debug!("Interrupts were disabled before exception");
+    }
+}
+
+pub(super) fn mask_irqs() {
+    super::disable_irqs();
 }

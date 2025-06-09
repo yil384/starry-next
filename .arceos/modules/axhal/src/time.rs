@@ -25,6 +25,16 @@ pub const NANOS_PER_MILLIS: u64 = 1_000_000;
 /// Number of nanoseconds in a microsecond.
 pub const NANOS_PER_MICROS: u64 = 1_000;
 
+/// Returns the current clock time in nanoseconds.
+pub fn current_time_nanos() -> u64 {
+    ticks_to_nanos(current_ticks())
+}
+
+/// Returns the current clock time in [`TimeValue`].
+pub fn current_time() -> TimeValue {
+    TimeValue::from_nanos(current_time_nanos())
+}
+
 /// Returns nanoseconds elapsed since system boot.
 pub fn monotonic_time_nanos() -> u64 {
     ticks_to_nanos(current_ticks())

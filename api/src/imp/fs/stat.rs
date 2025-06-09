@@ -1,156 +1,172 @@
-use core::ffi::{c_char, c_int};
+use axerrno::LinuxResult;
+use core::ffi::c_char;
+use macro_rules_attribute::apply;
 
-use axerrno::{AxError, LinuxError, LinuxResult};
-use axfs::fops::OpenOptions;
-use linux_raw_sys::general::{AT_EMPTY_PATH, stat, statfs, statx};
-
+use crate::imp::fs::status::TimeSpec;
 use crate::{
-    fd::{Directory, File, FileLike, Kstat, get_file_like},
-    path::handle_file_path,
-    ptr::{UserConstPtr, UserPtr, nullable},
+    ptr::{PtrWrapper, UserConstPtr, UserPtr},
+    syscall_instrument,
 };
 
-fn stat_at_path(path: &str) -> LinuxResult<Kstat> {
-    let opts = OpenOptions::new().set_read(true);
-    match axfs::fops::File::open(path, &opts) {
-        Ok(file) => File::new(file, path.into()).stat(),
-        Err(AxError::IsADirectory) => {
-            let dir = axfs::fops::Directory::open_dir(path, &opts)?;
-            Directory::new(dir, path.into()).stat()
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct Kstat {
+    /// 设备
+    pub st_dev: u64,
+    /// inode 编号
+    pub st_ino: u64,
+    /// 文件类型
+    pub st_mode: u32,
+    /// 硬链接数
+    pub st_nlink: u32,
+    /// 用户id
+    pub st_uid: u32,
+    /// 用户组id
+    pub st_gid: u32,
+    /// 设备号
+    pub st_rdev: u64,
+    /// padding
+    pub _pad0: u64,
+    /// 文件大小
+    pub st_size: u64,
+    /// 块大小
+    pub st_blksize: u32,
+    /// padding
+    pub _pad1: u32,
+    /// 块个数
+    pub st_blocks: u64,
+    /// 最后一次访问时间(秒)
+    pub st_atime_sec: isize,
+    /// 最后一次访问时间(纳秒)
+    pub st_atime_nsec: isize,
+    /// 最后一次修改时间(秒)
+    pub st_mtime_sec: isize,
+    /// 最后一次修改时间(纳秒)
+    pub st_mtime_nsec: isize,
+    /// 最后一次改变状态时间(秒)
+    pub st_ctime_sec: isize,
+    /// 最后一次改变状态时间(纳秒)
+    pub st_ctime_nsec: isize,
+}
+
+impl From<arceos_posix_api::ctypes::stat> for Kstat {
+    fn from(stat: arceos_posix_api::ctypes::stat) -> Self {
+        Self {
+            st_dev: stat.st_dev,
+            st_ino: stat.st_ino,
+            st_mode: stat.st_mode,
+            st_nlink: stat.st_nlink,
+            st_uid: stat.st_uid,
+            st_gid: stat.st_gid,
+            st_rdev: stat.st_rdev,
+            _pad0: 0,
+            st_size: stat.st_size as u64,
+            st_blksize: stat.st_blksize as u32,
+            _pad1: 0,
+            st_blocks: stat.st_blocks as u64,
+            st_atime_sec: stat.st_atime.tv_sec as isize,
+            st_atime_nsec: stat.st_atime.tv_nsec as isize,
+            st_mtime_sec: stat.st_mtime.tv_sec as isize,
+            st_mtime_nsec: stat.st_mtime.tv_nsec as isize,
+            st_ctime_sec: stat.st_ctime.tv_sec as isize,
+            st_ctime_nsec: stat.st_ctime.tv_nsec as isize,
         }
-        Err(e) => Err(e.into()),
     }
 }
 
-/// Get the file metadata by `path` and write into `statbuf`.
-///
-/// Return 0 if success.
-pub fn sys_stat(path: UserConstPtr<c_char>, statbuf: UserPtr<stat>) -> LinuxResult<isize> {
-    let path = path.get_as_str()?;
-    debug!("sys_stat <= path: {}", path);
-
-    *statbuf.get_as_mut()? = stat_at_path(path)?.into();
-
-    Ok(0)
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct FsStatxTimestamp {
+    pub tv_sec: i64,
+    pub tv_nsec: u32,
 }
 
-/// Get file metadata by `fd` and write into `statbuf`.
-///
-/// Return 0 if success.
-pub fn sys_fstat(fd: i32, statbuf: UserPtr<stat>) -> LinuxResult<isize> {
-    debug!("sys_fstat <= fd: {}", fd);
-    *statbuf.get_as_mut()? = get_file_like(fd)?.stat()?.into();
-    Ok(0)
-}
-
-/// Get the metadata of the symbolic link and write into `buf`.
-///
-/// Return 0 if success.
-pub fn sys_lstat(path: UserConstPtr<c_char>, statbuf: UserPtr<stat>) -> LinuxResult<isize> {
-    let path = path.get_as_str()?;
-    debug!("sys_lstat <= path: {}", path);
-
-    // TODO: symlink
-    *statbuf.get_as_mut()? = unsafe { core::mem::zeroed() };
-
-    Ok(0)
-}
-
-pub fn sys_fstatat(
-    dirfd: c_int,
-    path: UserConstPtr<c_char>,
-    statbuf: UserPtr<stat>,
-    flags: u32,
-) -> LinuxResult<isize> {
-    let path = nullable!(path.get_as_str())?;
-    debug!(
-        "sys_fstatat <= dirfd: {}, path: {:?}, flags: {}",
-        dirfd, path, flags
-    );
-
-    *statbuf.get_as_mut()? = if path.is_none_or(|s| s.is_empty()) {
-        if (flags & AT_EMPTY_PATH) == 0 {
-            return Err(LinuxError::ENOENT);
+impl From<TimeSpec> for FsStatxTimestamp {
+    fn from(ts: TimeSpec) -> Self {
+        Self {
+            tv_sec: ts.seconds as i64,
+            tv_nsec: ts.nanoseconds as u32,
         }
-        let f = get_file_like(dirfd)?;
-        f.stat()?.into()
-    } else {
-        let path = handle_file_path(dirfd, path.unwrap_or_default())?;
-        stat_at_path(path.as_str())?.into()
+    }
+}
+
+/// statfs - get filesystem statistics
+/// Standard C library (libc, -lc)
+/// <https://man7.org/linux/man-pages/man2/statfs.2.html>
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct StatFs {
+    /// Type of filesystem (see below)
+    pub f_type: FsWord,
+    /// Optimal transfer block size
+    pub f_bsize: FsWord,
+    /// Total data blocks in filesystem
+    pub f_blocks: FsBlkCnt,
+    /// Free blocks in filesystem
+    pub f_bfree: FsBlkCnt,
+    /// Free blocks available to unprivileged user
+    pub f_bavail: FsBlkCnt,
+    /// Total inodes in filesystem
+    pub f_files: FsFilCnt,
+    /// Free inodes in filesystem
+    pub f_ffree: FsFilCnt,
+    /// Filesystem ID
+    pub f_fsid: FsId,
+    /// Maximum length of filenames
+    pub f_namelen: FsWord,
+    /// Fragment size (since Linux 2.6)
+    pub f_frsize: FsWord,
+    /// Mount flags of filesystem (since Linux 2.6.36)
+    pub f_flags: FsWord,
+    /// Padding bytes reserved for future use
+    pub f_spare: [FsWord; 5],
+}
+
+/// Type of miscellaneous file system fields. (typedef long __fsword_t)
+pub type FsWord = isize;
+
+/// Type to count file system blocks. (typedef unsigned long __fsblkcnt_t)
+pub type FsBlkCnt = usize;
+
+/// Type to count file system nodes. (typedef unsigned long __fsfilcnt_t)
+pub type FsFilCnt = usize;
+
+/// Type of file system IDs.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct FsId {
+    /// raw value of the ID
+    pub val: [i32; 2],
+}
+
+pub struct FsType;
+
+impl FsType {
+    const EXT4_SUPER_MAGIC: u32 = 0xEF53;
+}
+
+// TODO: [dummy] return dummy values
+#[apply(syscall_instrument)]
+pub fn sys_statfs(path: UserConstPtr<c_char>, buf: UserPtr<StatFs>) -> LinuxResult<isize> {
+    let path = path.get_as_str()?;
+    let _ = arceos_posix_api::handle_file_path(-1, Some(path.as_ptr() as _), false)?;
+
+    // dummy data
+    let stat_fs = StatFs {
+        f_type: FsType::EXT4_SUPER_MAGIC as _,
+        f_bsize: 4096,
+        f_namelen: 255,
+        f_frsize: 4096,
+        f_blocks: 100000,
+        f_bfree: 50000,
+        f_bavail: 40000,
+        f_files: 1000,
+        f_ffree: 500,
+        ..Default::default()
     };
 
-    Ok(0)
-}
-
-pub fn sys_statx(
-    dirfd: c_int,
-    path: UserConstPtr<c_char>,
-    flags: u32,
-    _mask: u32,
-    statxbuf: UserPtr<statx>,
-) -> LinuxResult<isize> {
-    // `statx()` uses pathname, dirfd, and flags to identify the target
-    // file in one of the following ways:
-
-    // An absolute pathname(situation 1)
-    //        If pathname begins with a slash, then it is an absolute
-    //        pathname that identifies the target file.  In this case,
-    //        dirfd is ignored.
-
-    // A relative pathname(situation 2)
-    //        If pathname is a string that begins with a character other
-    //        than a slash and dirfd is AT_FDCWD, then pathname is a
-    //        relative pathname that is interpreted relative to the
-    //        process's current working directory.
-
-    // A directory-relative pathname(situation 3)
-    //        If pathname is a string that begins with a character other
-    //        than a slash and dirfd is a file descriptor that refers to
-    //        a directory, then pathname is a relative pathname that is
-    //        interpreted relative to the directory referred to by dirfd.
-    //        (See openat(2) for an explanation of why this is useful.)
-
-    // By file descriptor(situation 4)
-    //        If pathname is an empty string (or NULL since Linux 6.11)
-    //        and the AT_EMPTY_PATH flag is specified in flags (see
-    //        below), then the target file is the one referred to by the
-    //        file descriptor dirfd.
-
-    let path = nullable!(path.get_as_str())?;
-    debug!(
-        "sys_statx <= dirfd: {}, path: {:?}, flags: {}",
-        dirfd, path, flags
-    );
-
-    *statxbuf.get_as_mut()? = if path.is_none_or(|s| s.is_empty()) {
-        if (flags & AT_EMPTY_PATH) == 0 {
-            return Err(LinuxError::ENOENT);
-        }
-        let f = get_file_like(dirfd)?;
-        f.stat()?.into()
-    } else {
-        let path = handle_file_path(dirfd, path.unwrap_or_default())?;
-        stat_at_path(path.as_str())?.into()
-    };
-
-    Ok(0)
-}
-
-pub fn sys_statfs(path: UserConstPtr<c_char>, statfsbuf: UserPtr<statfs>) -> LinuxResult<isize> {
-    let path = path.get_as_str()?;
-    debug!("sys_statfs <= path: {:?}", path);
-
-    let mut statfs: statfs = unsafe { core::mem::zeroed() };
-    // TODO: get real statfs
-    statfs.f_bsize = 4096;
-    statfs.f_blocks = 1024;
-    statfs.f_bfree = 512;
-    statfs.f_bavail = 256;
-    statfs.f_files = 1024;
-    statfs.f_ffree = 512;
-    statfs.f_namelen = 255;
-
-    *statfsbuf.get_as_mut()? = statfs;
-
+    unsafe {
+        buf.get()?.write(stat_fs);
+    }
     Ok(0)
 }

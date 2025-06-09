@@ -1,6 +1,6 @@
 /.vscode
+*.img
 /.cargo
-/.idea
 .DS_Store
 *.elf
 *.bin
@@ -9,4 +9,4 @@ apps/*/build/
 **/Cargo.lock
 !/vendor/**/Cargo.lock
 /.axconfig.*
-*.img
+*.gz

@@ -12,7 +12,7 @@ use core::ops::DerefMut;
 
 use axdriver::prelude::*;
 use axdriver_net::{DevError, NetBufPtr};
-use axhal::time::NANOS_PER_MICROS;
+use axhal::time::{current_time_nanos, NANOS_PER_MICROS};
 use axsync::Mutex;
 use lazy_init::LazyInit;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -149,10 +149,12 @@ impl<'a> SocketSetWrapper<'a> {
 
     pub fn poll_interfaces(&self) {
         LOOPBACK.lock().poll(
-            Instant::from_micros_const((0 / NANOS_PER_MICROS) as i64),
+            Instant::from_micros_const((current_time_nanos() / NANOS_PER_MICROS) as i64),
             LOOPBACK_DEV.lock().deref_mut(),
             &mut self.0.lock(),
         );
+
+        ETH0.poll(&self.0);
     }
 
     pub fn remove(&self, handle: SocketHandle) {
@@ -222,8 +224,14 @@ impl DeviceWrapper {
 }
 
 impl Device for DeviceWrapper {
-    type RxToken<'a> = AxNetRxToken<'a> where Self: 'a;
-    type TxToken<'a> = AxNetTxToken<'a> where Self: 'a;
+    type RxToken<'a>
+        = AxNetRxToken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = AxNetTxToken<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let mut dev = self.inner.borrow_mut();

@@ -1,5 +1,6 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use kernel_guard::{NoOp, NoPreemptIrqSave};
 use kspin::{SpinNoIrq, SpinNoIrqGuard};
@@ -104,11 +105,16 @@ impl WaitQueue {
 
     /// Blocks the current task and put it into the wait queue, until other tasks
     /// notify it, or the given duration has elapsed.
+    /// `absolute` indicates whether the `dur` is an absolute time or a relative time.
     #[cfg(feature = "irq")]
-    pub fn wait_timeout(&self, dur: core::time::Duration) -> bool {
+    pub fn wait_timeout(&self, dur: core::time::Duration, absolute: bool) -> bool {
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
         let curr = crate::current();
-        let deadline = axhal::time::wall_time() + dur;
+        let deadline = if absolute {
+            dur
+        } else {
+            axhal::time::wall_time() + dur
+        };
         debug!(
             "task wait_timeout: {} deadline={:?}",
             curr.id_name(),
@@ -205,14 +211,27 @@ impl WaitQueue {
     /// Requeues at most `count` tasks in the wait queue to the target wait queue.
     ///
     /// Returns the number of tasks requeued.
-    pub fn requeue(&self, count: usize, target: &WaitQueue) -> usize {
-        let mut wq = self.queue.lock();
-        let mut target_wq = target.queue.lock();
-        let count = count.min(wq.len());
-        for task in wq.drain(..count) {
-            target_wq.push_back(task);
+    pub fn requeue(&self, mut count: usize, target: &WaitQueue) -> usize {
+        let tasks: Vec<_> = {
+            let mut wq = self.queue.lock();
+            count = count.min(wq.len());
+            wq.drain(..count).collect()
+        };
+        if !tasks.is_empty() {
+            let mut wq = target.queue.lock();
+            wq.extend(tasks);
         }
         count
+    }
+
+    /// Returns the number of tasks in the wait queue.
+    pub fn len(&self) -> usize {
+        self.queue.lock().len()
+    }
+
+    /// Returns true if the wait queue is empty.
+    pub fn is_empty(&self) -> bool {
+        self.queue.lock().is_empty()
     }
 }
 

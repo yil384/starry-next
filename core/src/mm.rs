@@ -1,8 +1,9 @@
 use core::ffi::CStr;
 
-use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+use alloc::{string::String, vec};
 use axerrno::{AxError, AxResult};
-use axhal::{mem::virt_to_phys, paging::MappingFlags};
+use axhal::mem::virt_to_phys;
+use axhal::paging::MappingFlags;
 use axmm::{AddrSpace, kernel_aspace};
 use kernel_elf_parser::{AuxvEntry, ELFParser, app_stack_region};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
@@ -27,13 +28,9 @@ pub fn copy_from_kernel(aspace: &mut AddrSpace) -> AxResult {
     Ok(())
 }
 
-unsafe extern "C" {
-    fn start_signal_trampoline();
-}
-
 /// Map the signal trampoline to the user address space.
 pub fn map_trampoline(aspace: &mut AddrSpace) -> AxResult {
-    let signal_trampoline_paddr = virt_to_phys((start_signal_trampoline as usize).into());
+    let signal_trampoline_paddr = virt_to_phys(axsignal::arch::signal_trampoline_address().into());
     aspace.map_linear(
         axconfig::plat::SIGNAL_TRAMPOLINE.into(),
         signal_trampoline_paddr,
@@ -51,7 +48,7 @@ pub fn map_trampoline(aspace: &mut AddrSpace) -> AxResult {
 ///
 /// # Returns
 /// - The entry point of the user app.
-fn map_elf(uspace: &mut AddrSpace, elf: &ElfFile) -> AxResult<(VirtAddr, [AuxvEntry; 16])> {
+fn map_elf(uspace: &mut AddrSpace, elf: &ElfFile) -> AxResult<(VirtAddr, [AuxvEntry; 17])> {
     let uspace_base = uspace.base().as_usize();
     let elf_parser = ELFParser::new(
         elf,
@@ -61,29 +58,29 @@ fn map_elf(uspace: &mut AddrSpace, elf: &ElfFile) -> AxResult<(VirtAddr, [AuxvEn
     )
     .map_err(|_| AxError::InvalidData)?;
 
-    for segement in elf_parser.ph_load() {
+    for segment in elf_parser.ph_load() {
         debug!(
             "Mapping ELF segment: [{:#x?}, {:#x?}) flags: {:#x?}",
-            segement.vaddr,
-            segement.vaddr + segement.memsz as usize,
-            segement.flags
+            segment.vaddr,
+            segment.vaddr + segment.memsz as usize,
+            segment.flags
         );
-        let seg_pad = segement.vaddr.align_offset_4k();
-        assert_eq!(seg_pad, segement.offset % PAGE_SIZE_4K);
+        let seg_pad = segment.vaddr.align_offset_4k();
+        assert_eq!(seg_pad, segment.offset % PAGE_SIZE_4K);
 
         let seg_align_size =
-            (segement.memsz as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+            (segment.memsz as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
         uspace.map_alloc(
-            segement.vaddr.align_down_4k(),
+            segment.vaddr.align_down_4k(),
             seg_align_size,
-            segement.flags,
+            segment.flags,
             true,
         )?;
         let seg_data = elf
             .input
-            .get(segement.offset..segement.offset + segement.filesz as usize)
+            .get(segment.offset..segment.offset + segment.filesz as usize)
             .ok_or(AxError::InvalidData)?;
-        uspace.write(segement.vaddr, seg_data)?;
+        uspace.write(segment.vaddr, seg_data)?;
         // TDOO: flush the I-cache
     }
 
@@ -111,24 +108,7 @@ pub fn load_user_app(
     if args.is_empty() {
         return Err(AxError::InvalidInput);
     }
-    let file_data = axfs::api::read(if args[0].starts_with("/bin/") {
-        "/musl/busybox"
-    } else {
-        args[0].as_str()
-    })?;
-    if file_data.starts_with(b"#!") {
-        let head = &file_data[2..file_data.len().min(256)];
-        let pos = head.iter().position(|c| *c == b'\n').unwrap_or(head.len());
-        let line = core::str::from_utf8(&head[..pos]).map_err(|_| AxError::InvalidData)?;
-
-        let new_args: Vec<String> = line
-            .trim()
-            .splitn(2, |c: char| c.is_ascii_whitespace())
-            .map(|s| s.trim_ascii().to_owned())
-            .chain(args.iter().cloned())
-            .collect();
-        return load_user_app(uspace, &new_args, envs);
-    }
+    let file_data = axfs::api::read(args[0].as_str())?;
     let elf = ElfFile::new(&file_data).map_err(|_| AxError::InvalidData)?;
 
     if let Some(interp) = elf
@@ -140,21 +120,26 @@ pub fn load_user_app(
             _ => panic!("Invalid data in Interp Elf Program Header"),
         };
 
-        let mut interp_path = axfs::api::canonicalize(
+        let interp_path = axfs::api::canonicalize(
             CStr::from_bytes_with_nul(interp)
                 .map_err(|_| AxError::InvalidData)?
                 .to_str()
                 .map_err(|_| AxError::InvalidData)?,
         )?;
 
-        if interp_path == "/lib/ld-linux-riscv64-lp64.so.1"
-            || interp_path == "/lib64/ld-linux-loongarch-lp64d.so.1"
-            || interp_path == "/lib64/ld-linux-x86-64.so.2"
-            || interp_path == "/lib/ld-linux-aarch64.so.1"
-        {
-            // TODO: Use soft link
-            interp_path = String::from("/musl/lib/libc.so");
-        }
+        // if interp_path == "/lib/ld-linux-riscv64-lp64.so.1"
+        //     || interp_path == "/lib/ld-musl-riscv64.so.1"
+        //     || interp_path == "/lib64/ld-linux-loongarch-lp64d.so.1"
+        // // || interp_path == "/lib64/ld-linux-x86-64.so.2"
+        // // || interp_path == "/lib/ld-linux-aarch64.so.1"
+        // {
+        //     // TODO: Use soft link
+        //     interp_path = String::from("/musl/lib/libc.so");
+        // }
+        //
+        // // if interp_path == "/lib64/ld-linux-x86-64.so.2" {
+        //     interp_path = String::from("/glibc/lib/ld-linux-x86-64.so.2")
+        // }
 
         // Set the first argument to the path of the user app.
         let mut new_args = vec![interp_path];
@@ -194,7 +179,11 @@ pub fn load_user_app(
 
     let user_sp = ustack_end - stack_data.len();
 
+    assert!(user_sp.is_aligned(16usize), "user sp is not aligned to 16");
+
     uspace.write(user_sp, stack_data.as_slice())?;
+
+    debug!("entry: {:#x?}  sp:: {:#x?}", entry, user_sp);
 
     Ok((entry, user_sp))
 }

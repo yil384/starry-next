@@ -1,13 +1,14 @@
+use crate::ptr::{PtrWrapper, UserOutPtr};
 use alloc::{sync::Arc, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
-use axprocess::{Pid, Process};
-use axtask::{TaskExtRef, current};
 use bitflags::bitflags;
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
-
-use crate::ptr::{UserPtr, nullable};
+use starry_core::task::{current_process, current_process_data};
+use syscall_trace::syscall_trace;
+use undefined_process::Pid;
+use undefined_process::process::Process;
 
 bitflags! {
     #[derive(Debug)]
@@ -48,24 +49,24 @@ impl WaitPid {
     fn apply(&self, child: &Arc<Process>) -> bool {
         match self {
             WaitPid::Any => true,
-            WaitPid::Pid(pid) => child.pid() == *pid,
-            WaitPid::Pgid(pgid) => child.group().pgid() == *pgid,
+            WaitPid::Pid(pid) => child.get_pid() == *pid,
+            WaitPid::Pgid(pgid) => child.get_group().get_pgid() == *pgid,
         }
     }
 }
 
-pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> LinuxResult<isize> {
+#[syscall_trace]
+pub fn sys_wait4(pid: i32, exit_code_ptr: UserOutPtr<i32>, options: u32) -> LinuxResult<isize> {
     let options = WaitOptions::from_bits_truncate(options);
     info!("sys_waitpid <= pid: {:?}, options: {:?}", pid, options);
 
-    let curr = current();
-    let process = curr.task_ext().thread.process();
-    let proc_data = curr.task_ext().process_data();
+    let process = current_process();
+    let process_data = current_process_data();
 
     let pid = if pid == -1 {
         WaitPid::Any
     } else if pid == 0 {
-        WaitPid::Pgid(process.group().pgid())
+        WaitPid::Pgid(process.get_group().get_pgid())
     } else if pid > 0 {
         WaitPid::Pid(pid as _)
     } else {
@@ -73,28 +74,37 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
     };
 
     let children = process
-        .children()
+        .get_children()
         .into_iter()
         .filter(|child| pid.apply(child))
+        // .filter(|child| {
+        //     options.contains(WaitOptions::WALL)
+        //         || (options.contains(WaitOptions::WCLONE)
+        //             == get_process_data(child.get_pid()).is_some_and(|x| x.is_clone_child()))
+        // })
         .collect::<Vec<_>>();
     if children.is_empty() {
         return Err(LinuxError::ECHILD);
     }
 
-    let exit_code = nullable!(exit_code_ptr.get_as_mut())?;
+    let exit_code = exit_code_ptr.get();
     loop {
         if let Some(child) = children.iter().find(|child| child.is_zombie()) {
             if !options.contains(WaitOptions::WNOWAIT) {
-                child.free();
+                child.release();
             }
-            if let Some(exit_code) = exit_code {
-                *exit_code = child.exit_code();
+            if let Ok(exit_code) = exit_code {
+                // TODO: other exit signals (low 8 bits)
+                unsafe {
+                    *exit_code = child.get_exit_code() << 8;
+                }
             }
-            return Ok(child.pid() as _);
+            return Ok(child.get_pid() as _);
         } else if options.contains(WaitOptions::WNOHANG) {
             return Ok(0);
         } else {
-            proc_data.child_exit_wq.wait();
+            // signal
+            process_data.child_exit_wq.wait();
         }
     }
 }

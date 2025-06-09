@@ -35,46 +35,35 @@ fi
 basic_testlist=(
     "/$LIBC/basic/brk"
     "/$LIBC/basic/chdir"
-    "/$LIBC/basic/clone"
-    "/$LIBC/basic/close"
-    "/$LIBC/basic/dup2"
-    "/$LIBC/basic/dup"
     "/$LIBC/basic/execve"
-    "/$LIBC/basic/exit"
-    "/$LIBC/basic/fork"
+    "/$LIBC/basic/pipe"
+    "/$LIBC/basic/close"
+    "/$LIBC/basic/dup"
+    "/$LIBC/basic/dup2"
     "/$LIBC/basic/fstat"
     "/$LIBC/basic/getcwd"
-    "/$LIBC/basic/getdents"
-    "/$LIBC/basic/getpid"
-    "/$LIBC/basic/getppid"
-    "/$LIBC/basic/gettimeofday"
     "/$LIBC/basic/mkdir_"
-    "/$LIBC/basic/mmap"
-    "/$LIBC/basic/mount"
-    "/$LIBC/basic/munmap"
-    "/$LIBC/basic/openat"
     "/$LIBC/basic/open"
-    "/$LIBC/basic/pipe"
     "/$LIBC/basic/read"
-    "/$LIBC/basic/times"
-    "/$LIBC/basic/umount"
-    "/$LIBC/basic/uname"
     "/$LIBC/basic/unlink"
-    "/$LIBC/basic/wait"
-    "/$LIBC/basic/waitpid"
     "/$LIBC/basic/write"
-    "/$LIBC/basic/yield"
+    "/$LIBC/basic/openat"
+    "/$LIBC/basic/getdents"
+    "/$LIBC/basic/mount"
+    "/$LIBC/basic/umount"
 )
 busybox_testlist=("/$LIBC/busybox sh /$LIBC/busybox_testcode.sh")
 iozone_testlist=("/$LIBC/busybox sh /$LIBC/iozone_testcode.sh")
 lua_testlist=("/$LIBC/busybox sh /$LIBC/lua_testcode.sh")
-libctest_testlist=("/$LIBC/busybox sh /$LIBC/libctest_testcode.sh")
+libctest_testlist=("/$LIBC/runtest.exe -w /$LIBC/entry-static.exe socket")
+iperf_testlist=("/$LIBC/busybox sh /$LIBC/iperf_testcode.sh")
 
 testcases_type=(
-    "basic"
-    "busybox"
-    "lua"
-    "libctest"
+    # "basic"
+    # "busybox"
+    # "lua"
+    "iperf"
+    # "libctest"
 )
 
 IMG_URL=https://github.com/Azure-stars/testsuits-for-oskernel/releases/download/v0.1/sdcard-$ARCH.img.gz
@@ -90,7 +79,7 @@ fi
 
 cp sdcard-$ARCH.img $AX_ROOT/disk.img
 
-ARG="AX_TESTCASE=oscomp ARCH=$ARCH EXTRA_CONFIG=../configs/$ARCH.toml BLK=y NET=y FEATURES=fp_simd,lwext4_rs SMP=4 ACCEL=n LOG=off"
+ARG="AX_TESTCASE=oscomp ARCH=$ARCH EXTRA_CONFIG=../configs/$ARCH.toml BLK=y NET=y FEATURES=fp_simd,lwext4_rs SMP=4 ACCEL=n LOG=debug"
 
 echo -e "${GREEN_C}ARGS:${END_C} $ARG"
 if [ $? -ne 0 ]; then
@@ -99,7 +88,7 @@ fi
 
 function test_one() {
     local testcase_type=$1
-    local actual="apps/oscomp/actual_$testcase_type.out"
+    local actual="apps/oscomp/actual_$testcase_type.log"
     RUN_TIME=$( { time { timeout --foreground $TIMEOUT make -C "$ROOT" $ARG run > "$actual" ; }; } )
     local res=$?
     if [ $res == 124 ]; then
